@@ -834,16 +834,18 @@ impl TranscriptionManager {
             return;
         }
         let (rx, cancelled) = self.router.open();
+        let mark = self.engine.cancel_mark();
         self.stream_active.store(false, Ordering::Release);
 
         let manager = self.clone();
-        thread::spawn(move || manager.run_stream_worker(rx, cancelled, worker_id));
+        thread::spawn(move || manager.run_stream_worker(rx, cancelled, mark, worker_id));
     }
 
     fn run_stream_worker(
         &self,
         rx: mpsc::Receiver<StreamCmd>,
         cancelled: Arc<AtomicBool>,
+        mark: CancelMark,
         worker_id: u64,
     ) {
         let _worker = StreamWorkerGuard {
@@ -853,12 +855,14 @@ impl TranscriptionManager {
         };
 
         // Wait for any in-progress model load to finish (start_stream races the
-        // background load kicked off when recording starts).
-        {
-            let mut is_loading = self.is_loading.lock().unwrap();
-            while *is_loading {
-                is_loading = self.loading_condvar.wait(is_loading).unwrap();
-            }
+        // background load kicked off when recording starts), exiting early if
+        // cancelled so finalize_live() unblocks and active_stream_worker clears.
+        if !wait_for_load_unless_cancelled(&self.is_loading, &self.loading_condvar, || {
+            cancelled.load(Ordering::Acquire) || self.engine.is_cancelled(mark)
+        }) {
+            self.router.clear();
+            drain_until_finalize(rx, Err(EngineError::Cancelled));
+            return;
         }
 
         let model_id = self.get_current_model().unwrap_or_default();
@@ -872,7 +876,7 @@ impl TranscriptionManager {
                 model_id
             );
             self.router.clear();
-            drain_until_finalize(rx);
+            drain_until_finalize(rx, Ok(None));
             return;
         };
         let caps = &info.capabilities;
@@ -893,7 +897,7 @@ impl TranscriptionManager {
         let Some(mut session) = LiveSession::begin(self, mode, &info, &model_id) else {
             // Nothing to decode live: the recording is transcribed in batch.
             self.router.clear();
-            drain_until_finalize(rx);
+            drain_until_finalize(rx, Ok(None));
             return;
         };
         self.touch_activity();
@@ -955,6 +959,10 @@ impl TranscriptionManager {
         if let Some(route) = self.router.take() {
             route.cancelled.store(true, Ordering::Release);
             let _ = route.tx.send(StreamCmd::Cancel);
+            // Lock `is_loading` before notifying so a stream worker checking
+            // `cancelled` under the mutex cannot miss this wakeup.
+            let _loading = self.is_loading.lock().unwrap_or_else(|e| e.into_inner());
+            self.loading_condvar.notify_all();
         }
         self.stream_active.store(false, Ordering::Release);
     }
@@ -965,6 +973,11 @@ impl TranscriptionManager {
     /// worker for it.
     pub fn cancel_transcription(&self) {
         self.engine.cancel();
+        // Wake any waiter blocked on an in-flight model load so it returns
+        // Cancelled immediately rather than holding Stage::Processing until the
+        // background load completes.
+        let _loading = self.is_loading.lock().unwrap_or_else(|e| e.into_inner());
+        self.loading_condvar.notify_all();
     }
 
     /// Emit a working-phase event to the streaming overlay (spinner + label).
@@ -979,15 +992,16 @@ impl TranscriptionManager {
     /// Transcribe a whole clip in batch: a re-transcribed history entry, or
     /// a file from the CLI.
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
-        Ok(self.complete(Instant::now(), audio, None)?.text)
+        Ok(self.complete(Instant::now(), audio, None, None)?.text)
     }
 
     /// Transcribe a finished recording: what its live decode produced, or a
     /// batch run of the whole recording when there is no live result.
     pub fn transcribe_recording(&self, samples: Vec<f32>) -> Result<Transcription> {
         let started = Instant::now();
+        let mark = self.engine.cancel_mark();
         let live = self.finalize_live(samples.len())?;
-        self.complete(started, samples, live)
+        self.complete(started, samples, live, Some(mark))
     }
 
     /// The final text of one transcription, from its live result or else a
@@ -997,6 +1011,7 @@ impl TranscriptionManager {
         started: Instant,
         audio: Vec<f32>,
         live: Option<RunOutcome>,
+        cancel_mark: Option<CancelMark>,
     ) -> Result<Transcription> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1018,7 +1033,7 @@ impl TranscriptionManager {
 
         let outcome = match live {
             Some(outcome) => outcome,
-            None => self.decode_batch(audio)?,
+            None => self.decode_batch(audio, cancel_mark)?,
         };
         let settings = get_settings(&self.app_handle);
         let language = outcome
@@ -1061,24 +1076,29 @@ impl TranscriptionManager {
 
     /// Decode a whole clip with the loaded model, loading it first if a load
     /// is under way.
-    fn decode_batch(&self, audio: Vec<f32>) -> Result<RunOutcome> {
+    fn decode_batch(&self, audio: Vec<f32>, cancel_mark: Option<CancelMark>) -> Result<RunOutcome> {
         // A cancel from here on (during the model-load wait or chunk planning
         // included) stops every run of this transcription.
-        let mark = self.engine.cancel_mark();
+        let mark = cancel_mark.unwrap_or_else(|| self.engine.cancel_mark());
         self.touch_activity();
-        let batch = self.batch_context(&audio)?;
+        let batch = self.batch_context(&audio, Some(mark))?;
         self.transcribe_cpp(mark, batch, audio)
     }
 
     /// Waits out any model load, then reads what a batch transcription of
     /// `audio` runs with: the loaded model, the settings, and the language
-    /// resolved for it.
-    fn batch_context(&self, audio: &[f32]) -> Result<BatchContext> {
-        {
-            let mut is_loading = self.is_loading.lock().unwrap();
-            while *is_loading {
-                is_loading = self.loading_condvar.wait(is_loading).unwrap();
-            }
+    /// resolved for it. When `cancel_mark` is `Some`, a cancel since that mark
+    /// unblocks the load wait immediately instead of waiting for the load to
+    /// finish.
+    fn batch_context(
+        &self,
+        audio: &[f32],
+        cancel_mark: Option<CancelMark>,
+    ) -> Result<BatchContext> {
+        if !wait_for_load_unless_cancelled(&self.is_loading, &self.loading_condvar, || {
+            cancel_mark.is_some_and(|mark| self.engine.is_cancelled(mark))
+        }) {
+            return Err(EngineError::Cancelled.into());
         }
         let Some(info) = self.engine.loaded() else {
             return Err(anyhow::anyhow!("Model is not loaded for transcription."));
@@ -1822,16 +1842,35 @@ fn cpp_translation_task(
     }
 }
 
+/// Waits for `is_loading` to clear, returning `false` immediately if
+/// `is_cancelled` becomes true while waiting.
+fn wait_for_load_unless_cancelled(
+    is_loading: &Mutex<bool>,
+    loading_condvar: &Condvar,
+    is_cancelled: impl Fn() -> bool,
+) -> bool {
+    let mut loading = is_loading.lock().unwrap_or_else(|e| e.into_inner());
+    while *loading {
+        if is_cancelled() {
+            return false;
+        }
+        loading = loading_condvar
+            .wait(loading)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    !is_cancelled()
+}
+
 /// Drain a stream command channel, ignoring fed audio, until the caller
 /// finalizes or cancels. Used when streaming can't actually run (model not
-/// loaded / not streaming-capable) so the finalize handshake still completes
-/// and the caller falls back to batch transcription.
-fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>) {
+/// loaded, not streaming-capable, or cancelled while waiting for a load) so
+/// any pending finalize handshake completes with `reply_value`.
+fn drain_until_finalize(rx: mpsc::Receiver<StreamCmd>, reply_value: StreamFinalizeReply) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
             StreamCmd::Feed(_) => {}
             StreamCmd::Finalize { reply, .. } => {
-                let _ = reply.send(Ok(None));
+                let _ = reply.send(reply_value);
                 break;
             }
             StreamCmd::Cancel => break,
@@ -2479,6 +2518,76 @@ mod tests {
             assert!(!echoes_vocabulary(speech, &words), "{speech}");
         }
         assert!(!echoes_vocabulary("Handy Qwen VRAM", &[]));
+    }
+
+    #[test]
+    fn load_wait_unblocks_immediately_on_cancel() {
+        let is_loading = Arc::new(Mutex::new(true));
+        let condvar = Arc::new(Condvar::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let wait_loading = Arc::clone(&is_loading);
+        let wait_condvar = Arc::clone(&condvar);
+        let wait_cancelled = Arc::clone(&cancelled);
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let ready = wait_for_load_unless_cancelled(&wait_loading, &wait_condvar, || {
+                wait_cancelled.load(Ordering::Acquire)
+            });
+            let _ = done_tx.send(ready);
+        });
+
+        // Give the waiter a moment to park on the condvar, then cancel while
+        // `is_loading` remains true.
+        thread::sleep(Duration::from_millis(20));
+        cancelled.store(true, Ordering::Release);
+        {
+            let _guard = is_loading.lock().unwrap();
+            condvar.notify_all();
+        }
+
+        let ready = done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waiter should wake immediately on cancel without waiting for load");
+        assert!(!ready);
+        waiter.join().unwrap();
+    }
+
+    #[test]
+    fn load_wait_returns_true_when_load_finishes_without_cancel() {
+        let is_loading = Arc::new(Mutex::new(true));
+        let condvar = Arc::new(Condvar::new());
+
+        let wait_loading = Arc::clone(&is_loading);
+        let wait_condvar = Arc::clone(&condvar);
+        let waiter = thread::spawn(move || {
+            wait_for_load_unless_cancelled(&wait_loading, &wait_condvar, || false)
+        });
+
+        thread::sleep(Duration::from_millis(20));
+        {
+            let mut loading = is_loading.lock().unwrap();
+            *loading = false;
+            condvar.notify_all();
+        }
+
+        assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn drain_until_finalize_propagates_cancelled_reply() {
+        let (tx, rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(StreamCmd::Feed(vec![0.0; 160])).unwrap();
+        tx.send(StreamCmd::Finalize {
+            reply: reply_tx,
+            samples: 160,
+        })
+        .unwrap();
+
+        drain_until_finalize(rx, Err(EngineError::Cancelled));
+
+        assert!(matches!(reply_rx.recv(), Ok(Err(EngineError::Cancelled))));
     }
 }
 

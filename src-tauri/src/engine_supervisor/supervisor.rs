@@ -416,6 +416,11 @@ impl EngineSupervisor {
         CancelMark(self.shared.epoch())
     }
 
+    /// Whether [`cancel`](Self::cancel) has been called since `mark` was taken.
+    pub fn is_cancelled(&self, mark: CancelMark) -> bool {
+        self.shared.cancelled_since(mark.0)
+    }
+
     /// [`transcribe`](Self::transcribe), cancelled by any cancel since `mark`.
     pub fn transcribe_since(
         &self,
@@ -2096,5 +2101,18 @@ mod tests {
         );
         assert!(status.success());
         set_fault(None, false);
+    }
+
+    #[test]
+    fn cancel_mark_reports_subsequent_cancel() {
+        let engine = EngineSupervisor::new(false);
+        let before = engine.cancel_mark();
+        assert!(!engine.is_cancelled(before));
+
+        engine.cancel();
+        assert!(engine.is_cancelled(before));
+
+        let after = engine.cancel_mark();
+        assert!(!engine.is_cancelled(after));
     }
 }
