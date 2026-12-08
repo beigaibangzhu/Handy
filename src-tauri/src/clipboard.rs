@@ -70,23 +70,49 @@ fn finish_clipboard_paste(
     paste_result
 }
 
-/// Pastes text using the clipboard: saves current content, writes text, sends paste keystroke, restores clipboard.
+fn should_restore_clipboard(clipboard_handling: ClipboardHandling) -> bool {
+    clipboard_handling != ClipboardHandling::CopyToClipboard
+}
+
+fn should_copy_after_paste(
+    paste_method: PasteMethod,
+    clipboard_handling: ClipboardHandling,
+) -> bool {
+    if clipboard_handling != ClipboardHandling::CopyToClipboard {
+        return false;
+    }
+    // Clipboard-based paste methods already leave the transcript on the
+    // clipboard when `CopyToClipboard` is selected, avoiding a redundant write.
+    !matches!(
+        paste_method,
+        PasteMethod::CtrlV | PasteMethod::CtrlShiftV | PasteMethod::ShiftInsert
+    )
+}
+
+/// Pastes text using the clipboard: writes text, sends the paste keystroke, and
+/// when `restore_clipboard` is true saves and restores the previous clipboard.
 fn paste_via_clipboard(
     text: &str,
     app_handle: &AppHandle,
     paste_method: &PasteMethod,
     paste_delay_ms: u64,
     paste_delay_after_ms: u64,
+    restore_clipboard: bool,
 ) -> Result<(), String> {
     let clipboard = app_handle.clipboard();
-    let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
-    // Only probe for an image when there is no text to restore. Text is by far the
-    // common case, and reading an image decodes the full bitmap, so this keeps the
-    // text path exactly as cheap as it was before.
-    let saved_image = if saved_text.is_none() {
-        clipboard.read_image().ok().map(|image| image.to_owned())
+    let (saved_text, saved_image) = if restore_clipboard {
+        let saved_text = clipboard.read_text().ok().filter(|t| !t.is_empty());
+        // Only probe for an image when there is no text to restore. Text is by far the
+        // common case, and reading an image decodes the full bitmap, so this keeps the
+        // text path exactly as cheap as it was before.
+        let saved_image = if saved_text.is_none() {
+            clipboard.read_image().ok().map(|image| image.to_owned())
+        } else {
+            None
+        };
+        (saved_text, saved_image)
     } else {
-        None
+        (None, None)
     };
 
     // Shift+Insert reads PRIMARY in many terminals and the clipboard in GUI
@@ -117,8 +143,8 @@ fn paste_via_clipboard(
 
     std::thread::sleep(Duration::from_millis(paste_delay_ms));
 
-    // Capture key injection errors so the original clipboard is restored before
-    // propagating them to the caller.
+    // Capture key injection errors so any saved clipboard/PRIMARY state is
+    // restored before propagating them to the caller.
     let paste_result = (|| -> Result<(), String> {
         // Send paste key combo
         #[cfg(target_os = "linux")]
@@ -143,19 +169,30 @@ fn paste_via_clipboard(
         Ok(())
     })();
 
+    #[cfg(target_os = "linux")]
+    let needs_restore = restore_clipboard || saved_primary.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let needs_restore = restore_clipboard;
+
+    if !needs_restore {
+        return paste_result;
+    }
+
     finish_clipboard_paste(paste_result, paste_delay_after_ms, || {
-        // Restore original clipboard content even when key injection failed.
-        // Text takes priority so this path stays identical to the previous behavior;
-        // an image is only restored when the clipboard held no text at all, which is
-        // the case that used to silently wipe screenshots.
-        if let Some(clipboard_content) = saved_text {
-            let _ = write_text_to_clipboard(app_handle, &clipboard_content);
-        } else if let Some(image) = saved_image {
-            info!("Restoring image to clipboard");
-            let _ = clipboard.write_image(&image);
-        } else {
-            // Nothing was there to begin with — don't leave the transcription behind.
-            let _ = clipboard.clear();
+        if restore_clipboard {
+            // Restore original clipboard content even when key injection failed.
+            // Text takes priority so this path stays identical to the previous behavior;
+            // an image is only restored when the clipboard held no text at all, which is
+            // the case that used to silently wipe screenshots.
+            if let Some(clipboard_content) = saved_text {
+                let _ = write_text_to_clipboard(app_handle, &clipboard_content);
+            } else if let Some(image) = saved_image {
+                info!("Restoring image to clipboard");
+                let _ = clipboard.write_image(&image);
+            } else {
+                // Nothing was there to begin with — don't leave the transcription behind.
+                let _ = clipboard.clear();
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(saved) = saved_primary {
@@ -991,6 +1028,7 @@ fn paste_as_configured(
                 &paste_method,
                 paste_delay_ms,
                 paste_delay_after_ms,
+                should_restore_clipboard(settings.clipboard_handling),
             )?
         }
         PasteMethod::ExternalScript => {
@@ -1014,7 +1052,7 @@ fn paste_as_configured(
     }
 
     // After pasting, optionally copy to clipboard based on settings
-    if settings.clipboard_handling == ClipboardHandling::CopyToClipboard {
+    if should_copy_after_paste(paste_method, settings.clipboard_handling) {
         write_text_to_clipboard(&app_handle, &text)?;
     }
 
@@ -1149,6 +1187,44 @@ e.g. 28:1 28:0 means pressing on the Enter button on a standard US keyboard.
 
         assert_eq!(result.unwrap_err(), "input failed");
         assert!(restored.get());
+    }
+
+    #[test]
+    fn copy_to_clipboard_skips_restore_and_redundant_copy_for_clipboard_paste() {
+        assert!(should_restore_clipboard(ClipboardHandling::DontModify));
+        assert!(!should_restore_clipboard(
+            ClipboardHandling::CopyToClipboard
+        ));
+
+        for method in [
+            PasteMethod::CtrlV,
+            PasteMethod::CtrlShiftV,
+            PasteMethod::ShiftInsert,
+        ] {
+            assert!(!should_copy_after_paste(
+                method,
+                ClipboardHandling::CopyToClipboard
+            ));
+            assert!(!should_copy_after_paste(
+                method,
+                ClipboardHandling::DontModify
+            ));
+        }
+
+        for method in [
+            PasteMethod::Direct,
+            PasteMethod::None,
+            PasteMethod::ExternalScript,
+        ] {
+            assert!(should_copy_after_paste(
+                method,
+                ClipboardHandling::CopyToClipboard
+            ));
+            assert!(!should_copy_after_paste(
+                method,
+                ClipboardHandling::DontModify
+            ));
+        }
     }
 
     #[cfg(unix)]
