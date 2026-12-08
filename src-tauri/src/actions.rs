@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -108,6 +109,41 @@ const POST_PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bumped per recording session, so a late paste from an earlier session
 /// doesn't reset the tray or hide the overlay of a newer one.
 static RECORDING_SESSION: AtomicU64 = AtomicU64::new(0);
+
+/// Drop guard that removes a newly written WAV file unless [`Self::keep`] is
+/// called after the recording is persisted to `history.db`. Prevents cancelled
+/// dictations, failed WAV verifications, and database insert errors from
+/// leaving unreferenced files in `recordings/` that retention cleanup never
+/// removes.
+struct PendingWavGuard {
+    path: Option<PathBuf>,
+}
+
+impl PendingWavGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn keep(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for PendingWavGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => debug!("Removed unreferenced WAV file: {}", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warn!(
+                    "Failed to remove unreferenced WAV file {}: {}",
+                    path.display(),
+                    e
+                ),
+            }
+        }
+    }
+}
 
 /// Drop guard that finishes the transcription pipeline, including immediate
 /// model unloading on early exits.
@@ -812,6 +848,9 @@ impl ShortcutAction for TranscribeAction {
                             false
                         }
                     };
+                    // Created after `wav_handle` finishes so the writer has closed
+                    // the file before Drop could remove it on early exit.
+                    let mut wav_guard = PendingWavGuard::new(wav_path_for_verify);
 
                     if rm.was_cancelled_since(cancel_generation) {
                         debug!("Transcription operation cancelled before output handling");
@@ -859,7 +898,7 @@ impl ShortcutAction for TranscribeAction {
 
                             // Save to history if WAV was saved
                             if wav_saved {
-                                if let Err(err) = hm.save_entry(
+                                match hm.save_entry(
                                     file_name,
                                     transcription,
                                     post_process,
@@ -867,7 +906,10 @@ impl ShortcutAction for TranscribeAction {
                                     processed.post_process_prompt.clone(),
                                     language,
                                 ) {
-                                    error!("Failed to save history entry: {}", err);
+                                    Ok(_) => wav_guard.keep(),
+                                    Err(err) => {
+                                        error!("Failed to save history entry: {}", err);
+                                    }
                                 }
                             }
 
@@ -1010,7 +1052,7 @@ impl ShortcutAction for TranscribeAction {
                             );
                             // Save entry with empty text so user can retry
                             if wav_saved {
-                                if let Err(save_err) = hm.save_entry(
+                                match hm.save_entry(
                                     file_name,
                                     String::new(),
                                     post_process,
@@ -1018,7 +1060,10 @@ impl ShortcutAction for TranscribeAction {
                                     None,
                                     None,
                                 ) {
-                                    error!("Failed to save failed history entry: {}", save_err);
+                                    Ok(_) => wav_guard.keep(),
+                                    Err(save_err) => {
+                                        error!("Failed to save failed history entry: {}", save_err);
+                                    }
                                 }
                             }
                             set_tray_state(&ah, TrayIconState::Idle);
@@ -1115,7 +1160,7 @@ mod tests {
     use super::{
         complete_unless_cancelled, is_blank_transcription, non_blank_post_processed_text,
         post_process_transcription, should_use_streaming_overlay, strip_invisible_chars,
-        strip_think_block, PostProcessOutcome,
+        strip_think_block, PendingWavGuard, PostProcessOutcome,
     };
     use crate::settings::{get_default_settings, AppSettings, OverlayStyle};
     use std::future;
@@ -1303,5 +1348,50 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::Live, false));
         assert!(!should_use_streaming_overlay(OverlayStyle::Minimal, true));
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
+    }
+
+    fn unique_temp_wav(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "handy-pending-wav-{label}-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn pending_wav_guard_removes_unreferenced_file_on_drop() {
+        let path = unique_temp_wav("drop");
+        std::fs::write(&path, b"RIFF").unwrap();
+        assert!(path.exists());
+
+        {
+            let _guard = PendingWavGuard::new(path.clone());
+        }
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn pending_wav_guard_keeps_file_when_persisted() {
+        let path = unique_temp_wav("keep");
+        std::fs::write(&path, b"RIFF").unwrap();
+
+        {
+            let mut guard = PendingWavGuard::new(path.clone());
+            guard.keep();
+        }
+
+        assert!(path.exists());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pending_wav_guard_ignores_missing_file() {
+        let path = unique_temp_wav("missing");
+        assert!(!path.exists());
+        let _guard = PendingWavGuard::new(path);
     }
 }
